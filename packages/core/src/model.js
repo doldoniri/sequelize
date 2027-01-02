@@ -42,7 +42,6 @@ import { Col } from './expression-builders/col.js';
 import { Where } from './expression-builders/where.js';
 import { InstanceValidator } from './instance-validator.js';
 import {
-  NESTED_UPDATE,
   _validateIncludedElements,
   alignRowsWithRecords,
   combineIncludes,
@@ -147,81 +146,26 @@ const nonCascadingOptions = [
   'hasMultiAssociation',
 ];
 
-// Track the persisted values while a query applies RETURNING or a hook reloads the instance.
-const savesInProgress = new WeakMap();
+// Field ownership lasts from query construction through the last after hook.
+// A nested write takes over its own fields, independently of other pending edits.
+const pendingFields = new WeakMap();
 
-function snapshotValue(value) {
-  // cloneDeep with onlyPlain keeps non-plain objects by reference.
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-
-  if (Buffer.isBuffer(value)) {
-    return Buffer.from(value);
-  }
-
-  return cloneDeep(value, true);
-}
-
-// Save by reference until a mutable value is exposed during the write.
-// Keep the instance's object intact so callers can still edit it in place.
-// JSON has a dedicated path setter. A read-only hook should not have to
-// copy the document. As elsewhere, direct JSON edits require changed(key, true).
-function exposeValue(instance, key, nestedWrite = false) {
-  const value = instance.dataValues[key];
-  if (value !== null && typeof value === 'object') {
-    const saves = savesInProgress.get(instance);
-    if (saves && (nestedWrite || !instance.modelDefinition.jsonAttributeNames.has(key))) {
-      let snapshot;
-      for (const save of saves) {
-        if (save.values[key] === value && !save.marks?.get(key)) {
-          snapshot ??= snapshotValue(value);
-          save.values[key] = snapshot;
-        }
-      }
-    }
-  }
-
-  return value;
-}
-
-// Keep calling changed() for models that override it. Distinguish a caller's
-// explicit dirty flag from the flags set by a setter or save cleanup.
-function setChangeFlag(instance, key, value) {
-  const saves = savesInProgress.get(instance);
-  if (!saves) {
-    instance.changed(key, value);
-
-    return;
-  }
-
-  const save = saves.at(-1);
-  const previous = save.setting;
-  save.setting = key;
-  try {
-    instance.changed(key, value);
-  } finally {
-    save.setting = previous;
+function markSetterChange(instance, key, value) {
+  const field = pendingFields.get(instance)?.get(key);
+  const forced = field?.edit?.forced;
+  instance.changed(key, true);
+  if (field) {
+    field.edit = { value, forced };
   }
 }
 
-function editedDuringSave(instance, save, key) {
-  const mark = save.marks?.get(key);
-  if (mark !== undefined) {
-    return mark;
-  }
-
-  const value = instance.dataValues[key];
-  const snapshot = save.values[key];
-  if (value === snapshot) {
-    return false;
-  }
-
-  if (Buffer.isBuffer(value) && Buffer.isBuffer(snapshot)) {
-    return !value.equals(snapshot);
-  }
-
-  return !isEqual(value, snapshot);
+function hasPendingChange(field, current) {
+  // A later raw assignment can replace a setter edit with a display-only value.
+  return Boolean(
+    field.edit &&
+    NodeUtil.isDeepStrictEqual(field.edit.value, current) &&
+    (field.edit.forced || !NodeUtil.isDeepStrictEqual(field.value, current)),
+  );
 }
 
 /**
@@ -3764,7 +3708,7 @@ Instead of specifying a Model, either:
    * @returns {any}
    */
   getDataValue(key) {
-    return exposeValue(this, key);
+    return this.dataValues[key];
   }
 
   /**
@@ -3776,13 +3720,14 @@ Instead of specifying a Model, either:
    * @param {any} value The new value for that attribute.
    */
   setDataValue(key, value) {
-    // After an explicit clear, only a change to the live value supersedes it.
-    // _previousDataValues can still contain the value from before this save.
-    const cleared = savesInProgress.get(this)?.some(save => save.marks?.get(key) === false);
-    const originalValue = cleared ? this.dataValues[key] : this._previousDataValues[key];
+    // During a write the previous database value is still visible to hooks.
+    // Setting it again can be a new edit, so compare with the current value.
+    const unchanged = pendingFields.get(this)?.has(key)
+      ? NodeUtil.isDeepStrictEqual(value, this.dataValues[key])
+      : isEqual(value, this._previousDataValues[key]);
 
-    if (!isEqual(value, originalValue)) {
-      setChangeFlag(this, key, true);
+    if (!unchanged) {
+      markSetterChange(this, key, value);
     }
 
     this.dataValues[key] = value;
@@ -3831,7 +3776,7 @@ Instead of specifying a Model, either:
         return this.dataValues[attributeName];
       }
 
-      return exposeValue(this, attributeName);
+      return this.dataValues[attributeName];
     }
 
     // TODO: move to its own method instead of overloading.
@@ -3861,18 +3806,6 @@ Instead of specifying a Model, either:
       }
 
       return values;
-    }
-
-    // Only fields being saved need a snapshot. Nested writes may share fields.
-    const saves = savesInProgress.get(this);
-    if (saves) {
-      const fields =
-        saves.length === 1
-          ? Object.keys(saves[0].values)
-          : new Set(saves.flatMap(save => Object.keys(save.values)));
-      for (const key of fields) {
-        exposeValue(this, key);
-      }
     }
 
     return this.dataValues;
@@ -3917,7 +3850,7 @@ Instead of specifying a Model, either:
       if (options.reset) {
         this.dataValues = {};
         for (const key in values) {
-          setChangeFlag(this, key, false);
+          this.changed(key, false);
         }
       }
 
@@ -4017,7 +3950,7 @@ Instead of specifying a Model, either:
       const newValue = this.dataValues[key];
       if (!isEqual(newValue, originalValue)) {
         this._previousDataValues[key] = originalValue;
-        setChangeFlag(this, key, true);
+        markSetterChange(this, key, newValue);
       }
     } else {
       // Check if we have included models, and if this key matches the include model names/aliases
@@ -4038,9 +3971,13 @@ Instead of specifying a Model, either:
             const path = tokenizePath(key);
             const previousNestedValue = getByPathArray(this.dataValues, path);
             if (!isEqual(previousNestedValue, value)) {
-              exposeValue(this, path[0], true);
+              const field = pendingFields.get(this)?.get(path[0]);
+              if (field && field.value === this.dataValues[path[0]]) {
+                field.value = cloneDeep(field.value, true);
+              }
+
               setByPathArray(this.dataValues, path, value);
-              setChangeFlag(this, path[0], true);
+              markSetterChange(this, path[0], this.dataValues[path[0]]);
             }
           }
 
@@ -4088,26 +4025,26 @@ Instead of specifying a Model, either:
             !isEqual(value, originalValue)))
       ) {
         this._previousDataValues[key] = originalValue;
-        setChangeFlag(this, key, true);
+        markSetterChange(this, key, value);
       }
 
-      // Dialects apply RETURNING directly to the instance. Keep the database value
-      // as the baseline, but do not overwrite a newer edit or an unsaved field.
-      const saves = options.comesFromDatabase && savesInProgress.get(this);
-      if (saves && !attributeDefinition?.autoIncrement) {
-        // A nested UPDATE can return a column written by an enclosing save.
-        const writer = saves.findLast(save => Object.hasOwn(save.values, key));
-        if (writer) {
-          const edited = editedDuringSave(this, writer, key);
-          writer.values[key] = value;
-          writer.marks?.delete(key);
+      const pending = options.comesFromDatabase && pendingFields.get(this);
+      if (
+        pending &&
+        !attributeDefinition?.primaryKey &&
+        !attributeDefinition?.autoIncrement &&
+        key !== modelDefinition.versionAttributeName
+      ) {
+        const field = pending.get(key);
+        if (field) {
+          const edited = hasPendingChange(field, this.dataValues[key]);
+          field.value = value;
           if (edited) {
             return this;
           }
-        } else if (this.changed(key)) {
+        } else if (!this.isNewRecord && this.changed(key)) {
           return this;
         } else {
-          // setDataValue compares future edits against the value accepted from RETURNING.
           this._previousDataValues[key] = value;
         }
       }
@@ -4160,20 +4097,10 @@ Instead of specifying a Model, either:
       return false;
     }
 
-    if (value === true || value === false) {
-      const saves = savesInProgress.get(this);
-      if (saves) {
-        const internal = saves.at(-1).setting === key;
-        for (const save of saves) {
-          if (!internal && Object.hasOwn(save.values, key)) {
-            // A caller can explicitly mark a mutable value obtained before save().
-            save.marks ??= new Map();
-            save.marks.set(key, value);
-          } else if (value && save.marks?.get(key) === false) {
-            // A new setter call supersedes an earlier explicit clear.
-            save.marks.delete(key);
-          }
-        }
+    if (typeof value === 'boolean') {
+      const field = pendingFields.get(this)?.get(key);
+      if (field) {
+        field.edit = value ? { value: this.dataValues[key], forced: true } : undefined;
       }
     }
 
@@ -4466,7 +4393,12 @@ Instead of specifying a Model, either:
 
             await instance.save(includeOptions);
 
-            await this[include.association.accessors.set](instance, {
+            // A hook may have edited a non-primary target key after its INSERT.
+            const key = include.association.targetKey;
+            const stored = instance.previous(key);
+            const target =
+              stored !== undefined && stored !== instance.getDataValue(key) ? stored : instance;
+            await this[include.association.accessors.set](target, {
               save: false,
               logging: options.logging,
             });
@@ -4493,6 +4425,8 @@ Instead of specifying a Model, either:
 
     const versionColumnName = versionAttr && modelDefinition.getColumnName(versionAttr);
     const values = mapValueFieldNames(this.dataValues, options.fields, this.constructor);
+    let query;
+    let args;
     let where;
 
     if (!this.isNewRecord) {
@@ -4500,67 +4434,87 @@ Instead of specifying a Model, either:
       if (versionAttr) {
         values[versionColumnName] = Number.parseInt(values[versionColumnName], 10) + 1;
       }
+
+      query = 'update';
+      args = [this, this.constructor.table, values, where, options];
     }
 
     if (!this.changed() && !this.isNewRecord) {
       return this;
     }
 
-    // A hook can save this instance again before the outer save finishes.
-    const saves = savesInProgress.get(this) ?? [];
-    // Do not traverse JSON or copy buffers on ordinary writes.
-    const save = { values: pojo() };
-    for (const field of options.fields) {
-      save.values[field] = this.dataValues[field];
+    if (this.isNewRecord) {
+      query = 'insert';
+      args = [this, this.constructor.table, values, options];
     }
 
-    let persisted = false;
-    saves.push(save);
-    savesInProgress.set(this, saves);
+    const owner = { finished: false };
+    const active = pendingFields.get(this);
+    const pending = active ?? new Map();
+    const standalone = !options.transaction && !options.connection;
 
+    // The database may generate a source key omitted from the INSERT.
+    // Included children must use the stored key even if a hook edits it.
+    const keys =
+      wasNewRecord && this._options.include
+        ? union(
+            options.fields,
+            this._options.include.map(include => include.association.sourceKey),
+          )
+        : options.fields;
+    for (const key of keys) {
+      const attribute = modelDefinition.attributes.get(key);
+      if (attribute && !attribute.primaryKey && !attribute.autoIncrement && key !== versionAttr) {
+        pending.set(key, {
+          owner,
+          value: this.dataValues[key],
+          outer: standalone ? active?.get(key) : undefined,
+        });
+      }
+    }
+
+    pendingFields.set(this, pending);
+    let result;
     try {
-      const { queryInterface, table } = this.constructor;
-      // The field map is local to this write. Avoid copying the entire options object.
-      if (saves.length > 1 && !this.isNewRecord) {
-        values[NESTED_UPDATE] = save;
-      }
-
-      const [result, rowsUpdated] = this.isNewRecord
-        ? await queryInterface.insert(this, table, values, options)
-        : await queryInterface.update(this, table, values, where, options);
-
-      // Some dialects assign the insert id directly, without RETURNING.
-      const autoIncrementAttr = modelDefinition.autoIncrementAttributeName;
-      if (wasNewRecord && autoIncrementAttr && Object.hasOwn(save.values, autoIncrementAttr)) {
-        save.values[autoIncrementAttr] = result.dataValues[autoIncrementAttr];
-      }
+      let rowsUpdated;
+      [result, rowsUpdated] = await this.constructor.queryInterface[query](...args);
 
       if (versionAttr) {
         // Check to see that a row was updated, otherwise it's an optimistic locking error.
         if (rowsUpdated < 1) {
           throw new SequelizeErrors.OptimisticLockError({
             modelName: this.constructor.name,
-            values: values[NESTED_UPDATE] ? omit(values, NESTED_UPDATE) : values,
+            values,
             where,
           });
         } else {
           result.dataValues[versionAttr] = values[versionColumnName];
-          save.values[versionAttr] = values[versionColumnName];
         }
       }
 
-      persisted = true;
-
-      // Dialects populate result.dataValues in place. Only fill missing
-      // attributes, without copying every loaded attribute back and forth.
-      for (const column of Object.keys(values)) {
-        const field = modelDefinition.columns.get(column)?.attributeName ?? column;
-        if (!Object.hasOwn(result.dataValues, field)) {
-          result.dataValues[field] = values[column];
+      // Transfer database generated values (defaults, autoincrement, etc)
+      for (const attribute of modelDefinition.attributes.values()) {
+        if (
+          attribute.columnName &&
+          values[attribute.columnName] !== undefined &&
+          attribute.columnName !== attribute.attributeName
+        ) {
+          values[attribute.attributeName] = values[attribute.columnName];
+          // TODO: if a column uses the same name as an attribute, this will break!
+          delete values[attribute.columnName];
         }
       }
 
+      Object.assign(values, result.dataValues);
+
+      Object.assign(result.dataValues, values);
       if (wasNewRecord && this._options.include && this._options.include.length > 0) {
+        const sourceValue = key => {
+          const field = pending.get(key);
+
+          return field ? field.value : this.get(key, { raw: true });
+        };
+
         await Promise.all(
           this._options.include
             .filter(
@@ -4629,9 +4583,8 @@ Instead of specifying a Model, either:
                   } else {
                     instance.set(
                       include.association.foreignKey,
-                      this.get(
+                      sourceValue(
                         include.association.sourceKey || this.constructor.primaryKeyAttribute,
-                        { raw: true },
                       ),
                       { raw: true },
                     );
@@ -4644,47 +4597,61 @@ Instead of specifying a Model, either:
         );
       }
 
-      // Run after hook
+      // A nested standalone UPDATE can succeed even if its after hook fails.
+      // Finish tracking a confirmed write before propagating the hook error.
+      let hookFailure;
       if (options.hooks) {
-        await this.constructor.hooks.runAsync(`after${hook}`, result, options);
-        await this.constructor.hooks.runAsync(`afterSave`, result, options);
-      }
-
-      for (const field of Object.keys(save.values)) {
-        result._previousDataValues[field] = save.values[field];
-        setChangeFlag(this, field, editedDuringSave(result, save, field));
-      }
-
-      this.isNewRecord = false;
-
-      return result;
-    } finally {
-      if (saves.length === 1) {
-        savesInProgress.delete(this);
-      } else {
-        const index = saves.indexOf(save);
-        saves.splice(index, 1);
-        // An afterQuery error can skip the version update even though the write committed.
-        if (!persisted && save.written && versionAttr) {
-          this.dataValues[versionAttr] = values[versionColumnName];
-          save.values[versionAttr] = values[versionColumnName];
-        }
-
-        if (persisted || save.written) {
-          for (const outer of saves.slice(0, index)) {
-            for (const field of Object.keys(save.values)) {
-              outer.values[field] = save.values[field];
-              if (save.marks?.has(field)) {
-                outer.marks ??= new Map();
-                outer.marks.set(field, save.marks.get(field));
-              } else {
-                outer.marks?.delete(field);
-              }
-            }
+        try {
+          await this.constructor.hooks.runAsync(`after${hook}`, result, options);
+          await this.constructor.hooks.runAsync(`afterSave`, result, options);
+        } catch (error) {
+          if (!active || !standalone || wasNewRecord || !(rowsUpdated > 0)) {
+            throw error;
           }
+
+          hookFailure = { error };
         }
+      }
+
+      for (const key of options.fields) {
+        const field = pending.get(key);
+        if (field && field.owner !== owner) {
+          continue;
+        }
+
+        const current = result.dataValues[key];
+        result._previousDataValues[key] = field ? field.value : current;
+        pending.delete(key);
+        this.changed(key, field ? hasPendingChange(field, current) : false);
+
+        // A successful standalone save establishes a new baseline in the enclosing
+        // hook. A transaction or a caller-owned connection can still roll back.
+        if (field?.outer && !field.outer.owner.finished) {
+          field.outer.value = field.value;
+          field.outer.edit = field.edit;
+          pending.set(key, field.outer);
+        }
+      }
+
+      if (hookFailure) {
+        throw hookFailure.error;
+      }
+    } finally {
+      owner.finished = true;
+      for (const [key, field] of pending) {
+        if (field.owner === owner) {
+          pending.delete(key);
+        }
+      }
+
+      if (pending.size === 0 && pendingFields.get(this) === pending) {
+        pendingFields.delete(this);
       }
     }
+
+    this.isNewRecord = false;
+
+    return result;
   }
 
   /**
@@ -4709,17 +4676,6 @@ Instead of specifying a Model, either:
       );
     }
 
-    // Mirror the reset below. A full reload can omit scoped attributes,
-    // while a partial reload must keep the other fields' saved values.
-    for (const save of savesInProgress.get(this) ?? []) {
-      for (const field of Object.keys(save.values)) {
-        if (!options.attributes || Object.hasOwn(reloaded.dataValues, field)) {
-          save.values[field] = reloaded.dataValues[field];
-          save.marks?.delete(field);
-        }
-      }
-    }
-
     // update the internal options of the instance
     this._options = reloaded._options;
     // re-set instance values
@@ -4727,6 +4683,13 @@ Instead of specifying a Model, either:
       raw: true,
       reset: !options.attributes,
     });
+
+    for (const [key, field] of pendingFields.get(this) ?? []) {
+      if (!options.attributes || Object.hasOwn(reloaded.dataValues, key)) {
+        field.value = this.dataValues[key];
+        field.edit = undefined;
+      }
+    }
 
     return this;
   }

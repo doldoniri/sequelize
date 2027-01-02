@@ -37,11 +37,7 @@ import { Value } from './expression-builders/value.js';
 import { Where, where } from './expression-builders/where.js';
 import { GeoJsonType } from './geo-json.js';
 import { importModels } from './import-models.js';
-import {
-  getTableNameWithSyncSchema,
-  NESTED_UPDATE,
-  setTransactionFromCls,
-} from './model-internals.js';
+import { getTableNameWithSyncSchema, setTransactionFromCls } from './model-internals.js';
 import { ManualOnDelete } from './model-repository.types.js';
 import { Model } from './model.js';
 import { Op } from './operators.js';
@@ -384,17 +380,6 @@ Use Sequelize#query if you wish to use replacements.`);
     setTransactionFromCls(options, this);
     const retryOptions = { ...this.options.retry, ...options.retry };
 
-    // Only a connection acquired here is known to be in autocommit mode.
-    // Do not pass the tracking object to hooks that might reuse their options.
-    let nestedUpdate;
-    if (options[NESTED_UPDATE]) {
-      if (!options.transaction && !options.connection) {
-        nestedUpdate = options[NESTED_UPDATE];
-      }
-
-      delete options[NESTED_UPDATE];
-    }
-
     return await retry(async () => {
       checkTransaction();
 
@@ -437,16 +422,9 @@ Use Sequelize#query if you wish to use replacements.`);
           return query.run(sql, convertedBindParameters);
         };
 
-        const result = await (this.dialect.canRunConcurrentQueries(connection)
+        return await (this.dialect.canRunConcurrentQueries(connection)
           ? run()
           : enqueueOnConnection(connection, run));
-
-        // Record the write before afterQuery can reject. A stale version updates zero rows.
-        if (nestedUpdate && result[1] > 0) {
-          nestedUpdate.written = true;
-        }
-
-        return result;
       } finally {
         try {
           await this.hooks.runAsync('afterQuery', options, query);
