@@ -1,5 +1,7 @@
-import { AggregateError, col, DataTypes, literal, Op } from '@sequelize/core';
+import type { Model } from '@sequelize/core';
+import { AggregateError, col, DataTypes, EmptyResultError, literal, Op } from '@sequelize/core';
 import { expect } from 'chai';
+import times from 'lodash/times.js';
 import sinon from 'sinon';
 import {
   beforeEach2,
@@ -474,6 +476,97 @@ describe('Model', () => {
         expect(users[2].uniqueName).to.equal('Michael');
         expect(users[2].secretValue).to.equal('26');
       });
+
+      it('should support the ignoreDuplicates option with individualHooks', async function () {
+        await this.User.create({ uniqueName: 'Peter', secretValue: '42' });
+
+        let hookCalls = 0;
+        this.User.hooks.addListener('beforeCreate', () => {
+          hookCalls++;
+        });
+
+        await this.User.bulkCreate(
+          [
+            { uniqueName: 'Peter', secretValue: '43' },
+            { uniqueName: 'Paul', secretValue: '23' },
+          ],
+          { ignoreDuplicates: true, individualHooks: true },
+        );
+
+        expect(hookCalls).to.equal(2);
+        const users = await this.User.findAll({ order: ['id'] });
+        expect(users.length).to.equal(2);
+        expect(users[0].uniqueName).to.equal('Peter');
+        expect(users[0].secretValue).to.equal('42');
+        expect(users[1].uniqueName).to.equal('Paul');
+        expect(users[1].secretValue).to.equal('23');
+      });
+
+      for (const version of [false, true]) {
+        it(`should not run the after hooks of a skipped record with individualHooks (version: ${version})`, async function () {
+          const Item = this.customSequelize.define(
+            'Item',
+            { uniqueName: { type: DataTypes.STRING, unique: true } },
+            { version },
+          );
+          await Item.sync({ force: true });
+          await Item.create({ uniqueName: 'Peter' });
+
+          const hookCalls: string[] = [];
+          Item.hooks.addListener('afterCreate', (item: Model) => {
+            hookCalls.push(`afterCreate ${item.get('uniqueName')}`);
+          });
+          Item.hooks.addListener('afterSave', (item: Model) => {
+            hookCalls.push(`afterSave ${item.get('uniqueName')}`);
+          });
+
+          const items = await Item.bulkCreate([{ uniqueName: 'Peter' }, { uniqueName: 'Paul' }], {
+            ignoreDuplicates: true,
+            individualHooks: true,
+          });
+
+          expect(hookCalls).to.deep.equal(['afterCreate Paul', 'afterSave Paul']);
+          expect(items[0].get('id')).to.equal(null);
+          expect(await Item.count()).to.equal(2);
+        });
+
+        it(`should only run the after hooks of inserted records with individualHooks and returning: false (version: ${version})`, async function () {
+          const Item = this.customSequelize.define(
+            'Item',
+            { uniqueName: { type: DataTypes.STRING, unique: true } },
+            { version },
+          );
+          await Item.sync({ force: true });
+          await Item.create({ uniqueName: 'Peter' });
+
+          const hookCalls: string[] = [];
+          Item.hooks.addListener('afterCreate', (item: Model) => {
+            hookCalls.push(`afterCreate ${item.get('uniqueName')}`);
+          });
+
+          await Item.bulkCreate([{ uniqueName: 'Peter' }, { uniqueName: 'Paul' }], {
+            ignoreDuplicates: true,
+            individualHooks: true,
+            returning: false,
+          });
+
+          expect(hookCalls).to.deep.equal(['afterCreate Paul']);
+          expect(await Item.count()).to.equal(2);
+        });
+      }
+
+      it('should reject if a hook throws EmptyResultError with ignoreDuplicates and individualHooks', async function () {
+        this.User.hooks.addListener('beforeCreate', () => {
+          throw new EmptyResultError('thrown by the hook');
+        });
+
+        await expect(
+          this.User.bulkCreate([{ uniqueName: 'Peter' }], {
+            ignoreDuplicates: true,
+            individualHooks: true,
+          }),
+        ).to.be.rejectedWith(EmptyResultError, 'thrown by the hook');
+      });
     } else {
       it('should throw an error when the ignoreDuplicates option is passed', async function () {
         const data = [
@@ -522,6 +615,33 @@ describe('Model', () => {
           expect(users[1].secretValue).to.equal('24');
           expect(users[2].uniqueName).to.equal('Michael');
           expect(users[2].secretValue).to.equal('26');
+        });
+
+        it('should support the updateOnDuplicate option with individualHooks', async function () {
+          await this.User.create({ uniqueName: 'Peter', secretValue: '42' });
+
+          let hookCalls = 0;
+          this.User.hooks.addListener('beforeCreate', () => {
+            hookCalls++;
+          });
+
+          // `secretValue` is stored in the `secret_value` column, so this also
+          // verifies that attribute names are mapped to column names.
+          await this.User.bulkCreate(
+            [
+              { uniqueName: 'Peter', secretValue: '43' },
+              { uniqueName: 'Paul', secretValue: '23' },
+            ],
+            { updateOnDuplicate: ['secretValue'], individualHooks: true },
+          );
+
+          expect(hookCalls).to.equal(2);
+          const users = await this.User.findAll({ order: ['id'] });
+          expect(users.length).to.equal(2);
+          expect(users[0].uniqueName).to.equal('Peter');
+          expect(users[0].secretValue).to.equal('43');
+          expect(users[1].uniqueName).to.equal('Paul');
+          expect(users[1].secretValue).to.equal('23');
         });
 
         describe('should support the updateOnDuplicate option with primary keys', () => {
@@ -1342,6 +1462,34 @@ describe('Model', () => {
         });
       });
     }
+
+    it('inserts nothing if one of the rows is rejected', async () => {
+      const User = sequelize.define('User', {
+        username: { type: DataTypes.STRING, allowNull: false },
+      });
+      await User.sync({ force: true });
+
+      await expect(User.bulkCreate([{ username: 'John' }, { username: null }])).to.be.rejected;
+
+      expect(await User.count()).to.equal(0);
+    });
+
+    it('inserts nothing if one of more than 1000 rows is rejected (#15426)', async () => {
+      const User = sequelize.define('User', {
+        username: { type: DataTypes.STRING, allowNull: false },
+      });
+      await User.sync({ force: true });
+
+      const rows = [...times(1000, () => ({ username: 'John' })), { username: null }];
+      const error = await expect(User.bulkCreate(rows)).to.be.rejected;
+      if (dialectName === 'mssql') {
+        expect(error.message).to.include(
+          "MSSQL doesn't allow for inserting more than 1,000 rows at a time",
+        );
+      }
+
+      expect(await User.count()).to.equal(0);
+    });
 
     describe('enums', () => {
       it('correctly restores enum values', async function () {
